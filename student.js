@@ -114,7 +114,7 @@
 
   function resultHtml(r) {
     const label = { submitted: ["ok", "Submitted"], expired: ["warn", "Time ran out — your answers were submitted"], closed: ["bad", "Closed: " + (r.reason || "too many warnings")] }[r.status] || ["", r.status];
-    const score = r.score != null ? `<div style="font-size:28px;font-weight:700;margin-top:6px">${r.grade} / ${r.marks_out_of}</div><div class="muted small">${r.score} of ${r.max_score} points</div>` : `<div class="muted small">Your grade will be published by your instructor.</div>`;
+    const score = r.grade != null && r.marks_out_of != null ? `<div style="font-size:28px;font-weight:700;margin-top:6px">${r.grade} / ${r.marks_out_of}</div>` : `<div class="muted small">Your grade will be published by your instructor.</div>`;
     return `<div class="notice ${label[0]}">${esc(label[1])}</div>${score}`;
   }
 

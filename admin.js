@@ -244,6 +244,7 @@
 
   // ---------------- RESULTS ----------------
   let resultsCache = { rows: [], exam: null };
+  let editedAttempts = new Set();
   async function viewResults() {
     const v = $("#view");
     if (!exams.length) { v.innerHTML = `<div class="card muted">Create an exam first.</div>`; return; }
@@ -279,6 +280,8 @@
       sb.from("attempts").select("id,student_id,status,close_reason,warnings,score,max_score,grade,started_at,submitted_at,deadline,current_index,question_ids").eq("exam_id", selectedExam).limit(5000).then(must),
       sb.from("exam_sections").select("section").eq("exam_id", selectedExam).then(must),
     ]);
+    const edits = must(await sb.from("attempt_events").select("attempt_id").eq("kind", "grade_edit").limit(10000));
+    editedAttempts = new Set(edits.map((e) => e.attempt_id));
     const scheduled = new Set(secRows.map((r) => r.section));
     const byId = Object.fromEntries(attempts.map((a) => [a.student_id, a]));
     resultsCache = { exam: ex, rows: students.map((s) => ({ ...s, a: byId[s.student_id] || null, eligible: s.section == null || scheduled.has(s.section) })) };
@@ -299,18 +302,99 @@
     const pill = (a) => !a ? `<span class="pill">not started</span>` : ({ in_progress: `<span class="pill live">in progress ${a.current_index}/${a.question_ids.length}</span>`,
       submitted: `<span class="pill ok">submitted</span>`, expired: `<span class="pill warn">time ran out</span>`, closed: `<span class="pill bad">closed</span>` }[a.status]);
     $("#tb").innerHTML = list.map((r) => `<tr><td>${r.student_id}</td><td class="rtl">${esc(r.name)}</td><td>${r.section ?? "–"}</td><td>${pill(r.a)}</td>
-      <td>${r.a ? `<a href="#" data-ev="${r.a.id}">${r.a.warnings}</a>` : ""}</td><td><b>${r.a?.grade ?? ""}</b></td><td>${r.a && r.a.score != null ? `${r.a.score}/${r.a.max_score}` : ""}</td>
+      <td>${r.a ? `<a href="#" data-ev="${r.a.id}">${r.a.warnings}</a>` : ""}</td><td><b>${r.a?.grade ?? ""}</b>${r.a && editedAttempts.has(r.a.id) ? ` <span title="Grade changed by instructor — see the activity log" style="color:var(--warn)">✎</span>` : ""}</td><td>${r.a && r.a.score != null ? `${r.a.score}/${r.a.max_score}` : ""}</td>
       <td>${fmt(r.a?.started_at)}</td><td>${fmt(r.a?.submitted_at)}</td>
-      <td>${r.a ? `${r.a.status === "in_progress" ? `<button class="small" data-end="${r.a.id}">End now</button>` : ""}<button class="small danger" data-retake="${r.a.id}" title="Delete this attempt so the student can take the exam again">Allow retake</button>` : ""}</td></tr>`).join("");
+      <td style="white-space:nowrap">${r.a && r.a.question_ids.length ? `<button class="small" data-ans="${r.a.id}">Answers</button>` : ""}
+        ${r.a?.status !== "in_progress" ? `<button class="small" data-grade="${r.student_id}">Grade</button>` : ""}
+        ${r.a ? `${r.a.status === "in_progress" ? `<button class="small" data-end="${r.a.id}">End now</button>` : ""}<button class="small danger" data-retake="${r.a.id}" title="Delete this attempt so the student can take the exam again">Allow retake</button>` : ""}</td></tr>`).join("");
+    $$("[data-ans]").forEach((b) => (b.onclick = () => showAnswers(b.dataset.ans)));
+    $$("[data-grade]").forEach((b) => (b.onclick = () => editGrade(resultsCache.rows.find((r) => r.student_id === b.dataset.grade))));
     $$("[data-ev]").forEach((a) => (a.onclick = (e) => { e.preventDefault(); showEvents(a.dataset.ev); }));
     $$("[data-end]").forEach((b) => (b.onclick = async () => { if (!confirm("End this student's exam now and grade what they answered?")) return; must(await sb.rpc("admin_force_submit", { p_attempt: b.dataset.end })); loadResults(); }));
     $$("[data-retake]").forEach((b) => (b.onclick = async () => { if (!confirm("Delete this attempt? The student will be able to start again (with new random questions), as long as their section window is open.")) return; must(await sb.from("attempts").delete().eq("id", b.dataset.retake)); loadResults(); }));
   }
 
+  function modal(html, wide) {
+    const back = document.createElement("div"); back.className = "modal-back";
+    back.innerHTML = `<div class="modal" style="${wide ? "max-width:820px;max-height:90vh;overflow:auto" : ""}">${html}</div>`;
+    document.body.appendChild(back);
+    back.addEventListener("click", (e) => { if (e.target === back) back.remove(); });
+    return back;
+  }
+
+  // What the student saw, what they chose, and what was correct.
+  async function showAnswers(attemptId) {
+    const a = must(await sb.from("attempts").select("*").eq("id", attemptId).single());
+    const qs = must(await sb.from("questions").select("*").eq("exam_id", a.exam_id).limit(5000));
+    const byId = Object.fromEntries(qs.map((q) => [String(q.id), q]));
+    const st = resultsCache.rows.find((r) => r.student_id === a.student_id) || { name: "", student_id: a.student_id };
+    const ex = exams.find((e) => e.id === a.exam_id);
+    let right = 0, wrong = 0, blank = 0;
+    const items = a.question_ids.map((qid, i) => {
+      const q = byId[String(qid)];
+      if (!q) return `<div class="card"><b>Q${i + 1}</b> <span class="muted">— this question was deleted from the bank after the exam.</span></div>`;
+      const order = (a.option_orders && a.option_orders[qid]) || q.options.map((_, k) => k);
+      const ans = (a.answers && a.answers[qid]) || null;
+      const chosen = new Set(ans || []);
+      const correct = new Set(q.correct);
+      const isRight = ans && ans.length && ans.length === correct.size && ans.every((k) => correct.has(k));
+      let verdict;
+      if (!ans) verdict = i >= a.current_index ? `<span class="pill">not reached</span>` : `<span class="pill">no answer</span>`;
+      else if (!ans.length) verdict = `<span class="pill warn">skipped</span>`;
+      else verdict = isRight ? `<span class="pill ok">correct · +${q.points}</span>` : `<span class="pill bad">wrong · 0/${q.points}</span>`;
+      if (isRight) right++; else if (ans && ans.length) wrong++; else blank++;
+      const opts = order.map((k, pos) => {
+        const c = correct.has(k), ch = chosen.has(k);
+        const mark = ch && c ? "✔" : ch && !c ? "✘" : c ? "✔" : "";
+        const style = c ? "border-color:var(--ok);background:var(--ok-bg)" : ch ? "border-color:var(--bad);background:var(--bad-bg)" : "";
+        return `<div class="opt" style="cursor:default;${style}"><b style="width:18px">${String.fromCharCode(65 + pos)}</b>
+          <span dir="auto" style="flex:1">${esc(q.options[k])}</span>
+          <span class="small" style="white-space:nowrap">${ch ? "<b>student's answer</b> " : ""}${c ? `<span style="color:var(--ok)">correct</span> ` : ""}${mark}</span></div>`;
+      }).join("");
+      return `<div class="card" style="margin-bottom:10px"><div class="row"><b>Q${i + 1}</b><span class="small muted">${q.qtype === "multi" ? "choose all correct" : q.qtype === "tf" ? "true / false" : "one answer"}</span><span class="spacer"></span>${verdict}</div>
+        <div dir="auto" style="white-space:pre-wrap;margin:6px 0 8px">${esc(q.body)}</div>${opts}</div>`;
+    });
+    const back = modal(`<div class="row"><h3 style="margin:0" dir="auto">${esc(st.name)}</h3><span class="spacer"></span><button id="mx">Close</button></div>
+      <div class="small muted" style="margin:4px 0 12px">${esc(a.student_id)} · ${esc(ex?.title || "")} · status: ${esc(a.status)}${a.close_reason ? " (" + esc(a.close_reason) + ")" : ""} · warnings: ${a.warnings}</div>
+      <div class="stats" style="margin-bottom:12px"><div class="stat"><b>${a.grade ?? "–"}</b><span class="small muted">grade / ${ex?.marks_out_of ?? ""}${editedAttempts.has(a.id) ? " (edited)" : ""}</span></div>
+        <div class="stat"><b>${a.score ?? "–"} / ${a.max_score ?? "–"}</b><span class="small muted">points</span></div>
+        <div class="stat"><b style="color:var(--ok)">${right}</b><span class="small muted">correct</span></div>
+        <div class="stat"><b style="color:var(--bad)">${wrong}</b><span class="small muted">wrong</span></div>
+        <div class="stat"><b>${blank}</b><span class="small muted">skipped / not reached</span></div></div>
+      ${items.join("")}`, true);
+    $("#mx", back).onclick = () => back.remove();
+  }
+
+  function editGrade(r) {
+    const ex = resultsCache.exam; const a = r.a;
+    const back = modal(`<h3>Grade — <span dir="auto">${esc(r.name)}</span></h3>
+      <div class="small muted">${esc(r.student_id)} · ${esc(ex.title)}</div>
+      ${a ? `<p class="small">Current grade: <b>${a.grade ?? "–"}</b> / ${ex.marks_out_of} (${a.score ?? "–"} of ${a.max_score ?? "–"} points)</p>`
+          : `<div class="notice warn small">This student hasn't taken the exam. Setting a grade records it as finished, so they <b>won't be able to take it</b> (unless you click "Allow retake" later).</div>`}
+      <label class="f">New grade (out of ${ex.marks_out_of})</label><input type="number" id="gv" min="0" step="0.25" value="${a?.grade ?? ""}">
+      <label class="f">Note (optional, saved in the activity log)</label><input type="text" id="gn" placeholder="e.g. re-marked question 3, medical excuse…">
+      <div id="gerr"></div>
+      <div class="row" style="margin-top:14px"><span class="spacer"></span><button id="gc">Cancel</button><button class="primary" id="gs">Save grade</button></div>`);
+    $("#gc", back).onclick = () => back.remove();
+    $("#gs", back).onclick = async () => {
+      const g = $("#gv", back).value.trim();
+      if (g === "" || isNaN(+g) || +g < 0) { $("#gerr", back).innerHTML = `<div class="notice bad small">Enter a grade of 0 or more.</div>`; return; }
+      if (+g > +ex.marks_out_of && !confirm(`${g} is more than the maximum (${ex.marks_out_of}). Save anyway?`)) return;
+      const { error } = await sb.rpc("admin_set_grade", { p_exam: ex.id, p_student: r.student_id, p_grade: +g, p_note: $("#gn", back).value });
+      if (error) {
+        const m = /STILL_IN_EXAM/.test(error.message) ? "The student is still in the exam. Wait until they finish, or click \"End now\" first."
+          : /function .*admin_set_grade|Could not find the function/i.test(error.message) ? "The database update hasn't been run yet: run supabase/update_grades_and_review.sql in the Supabase SQL Editor."
+          : error.message;
+        $("#gerr", back).innerHTML = `<div class="notice bad small">${esc(m)}</div>`; return;
+      }
+      back.remove(); toast("Grade saved"); loadResults();
+    };
+  }
+
   async function showEvents(id) {
     const ev = must(await sb.from("attempt_events").select("*").eq("attempt_id", id).order("at"));
     const back = document.createElement("div"); back.className = "modal-back";
-    back.innerHTML = `<div class="modal"><h3>Activity log</h3><table>${ev.map((e) => `<tr><td>${fmt(e.at)}</td><td>${e.kind === "violation" ? `<b style="color:var(--bad)">warning</b>` : esc(e.kind)}</td><td>${esc(e.detail || "")}</td></tr>`).join("")}</table>
+    back.innerHTML = `<div class="modal"><h3>Activity log</h3><table>${ev.map((e) => `<tr><td>${fmt(e.at)}</td><td>${e.kind === "violation" ? `<b style="color:var(--bad)">warning</b>` : e.kind === "grade_edit" ? `<b style="color:var(--warn)">grade changed</b>` : esc(e.kind)}</td><td>${esc(e.detail || "")}</td></tr>`).join("")}</table>
       <div class="row" style="margin-top:12px"><span class="spacer"></span><button>Close</button></div></div>`;
     document.body.appendChild(back); $("button", back).onclick = () => back.remove();
   }
@@ -368,17 +452,72 @@
 
   // ---------------- ROSTER ----------------
   async function viewRoster() {
-    const st = must(await sb.from("students").select("section").limit(5000));
+    const [st, att] = await Promise.all([
+      sb.from("students").select("*").order("student_id").limit(5000).then(must),
+      sb.from("attempts").select("student_id,exam_id,status,grade").limit(20000).then(must),
+    ]);
     const counts = {}; st.forEach((s) => (counts[s.section ?? "none"] = (counts[s.section ?? "none"] || 0) + 1));
+    const attBy = {}; att.forEach((a) => (attBy[a.student_id] = (attBy[a.student_id] || 0) + 1));
+    const secOpts = (cur) => `<option value="" ${cur == null ? "selected" : ""}>No section</option>` +
+      [...new Set([...sections, ...(cur != null ? [cur] : [])])].sort((a, b) => a - b).map((n) => `<option value="${n}" ${cur == n ? "selected" : ""}>Section ${n}</option>`).join("");
     const v = $("#view");
     v.innerHTML = `<div class="card"><h2>Current list</h2><div class="stats">${Object.entries(counts).sort().map(([k, n]) => `<div class="stat"><b>${n}</b><span class="small muted">${k === "none" ? "No section" : "Section " + k}</span></div>`).join("")}
       <div class="stat"><b>${st.length}</b><span class="small muted">Total</span></div></div>
       <p class="small muted">Students sign in with <b>&lt;student ID&gt;@${esc(CFG.ALLOWED_DOMAIN)}</b>. Anyone not on this list is refused.</p></div>
-      <div class="card"><h2>Replace the list (new term / changes)</h2>
+
+      <div class="card"><h2>Add a student</h2>
+        <div class="grid" style="grid-template-columns: 160px 1fr 160px auto; align-items:end">
+          <div><label class="f">Student ID</label><input type="text" id="nid" inputmode="numeric" placeholder="420260000"></div>
+          <div><label class="f">Name</label><input type="text" id="nname" dir="auto"></div>
+          <div><label class="f">Section</label><select id="nsec">${secOpts(null)}</select></div>
+          <div><button class="primary" id="nadd">Add</button></div>
+        </div><div id="nmsg"></div></div>
+
+      <div class="card"><div class="row"><h2>Students</h2><span class="spacer"></span>
+        <select id="sf" style="width:auto"><option value="">All sections</option>${sections.map((n) => `<option value="${n}">Section ${n}</option>`).join("")}<option value="none">No section</option></select>
+        <input type="text" id="sq" placeholder="Search ID or name" style="width:220px"></div>
+        <p class="small muted" style="margin:6px 0 10px">Changing a section takes effect right away for exams the student hasn't started. It does not change an exam they already took.</p>
+        <div class="scroll"><table><thead><tr><th>ID</th><th>Name</th><th>Section</th><th>Exams taken</th><th></th></tr></thead><tbody id="stb"></tbody></table></div></div>
+
+      <div class="card"><h2>Replace the whole list (new term)</h2>
       <p class="small muted">Select the course grades sheet (everyone, gives "no section" to those missing from the section lists) and the section files from the student system, together. Section numbers are read from "اسم السكشن: سكشن N" or the file name.</p>
       <label class="btn">Choose files<input type="file" id="rf" multiple accept=".xls,.xlsx" hidden></label>
       <div id="rprev" style="margin-top:12px"></div></div>`;
     $("#rf").onchange = (ev) => previewRoster([...ev.target.files]);
+
+    const draw = () => {
+      const f = $("#sf").value, q = $("#sq").value.trim().toLowerCase();
+      const list = st.filter((s) => (f === "" || (f === "none" ? s.section == null : s.section == f)) && (!q || s.student_id.includes(q) || s.name.toLowerCase().includes(q)));
+      $("#stb").innerHTML = list.slice(0, 700).map((s) => `<tr><td>${esc(s.student_id)}</td><td class="rtl">${esc(s.name)}</td>
+        <td><select data-sec="${esc(s.student_id)}" style="width:auto">${secOpts(s.section)}</select></td>
+        <td>${attBy[s.student_id] || ""}</td>
+        <td><button class="small danger" data-del="${esc(s.student_id)}">Remove</button></td></tr>`).join("");
+      $$("[data-sec]").forEach((sel) => (sel.onchange = async () => {
+        const id = sel.dataset.sec, val = sel.value === "" ? null : +sel.value;
+        const { error } = await sb.from("students").update({ section: val }).eq("student_id", id);
+        if (error) { toast("Error: " + error.message, 5000); return; }
+        const s = st.find((x) => x.student_id === id); if (s) s.section = val;
+        toast(`${id} → ${val == null ? "no section" : "section " + val}`);
+      }));
+      $$("[data-del]").forEach((b) => (b.onclick = async () => {
+        const id = b.dataset.del, s = st.find((x) => x.student_id === id), n = attBy[id] || 0;
+        if (!confirm(`Remove ${id} (${s?.name || ""}) from the list?` + (n ? `\n\nWARNING: this also deletes their ${n} exam attempt(s) and grade(s).` : "") + "\n\nThey will no longer be able to sign in.")) return;
+        const { error } = await sb.from("students").delete().eq("student_id", id);
+        if (error) { toast("Error: " + error.message, 5000); return; }
+        toast(`Removed ${id}`); viewRoster();
+      }));
+    };
+    $("#sf").onchange = draw; $("#sq").oninput = draw; draw();
+
+    $("#nadd").onclick = async () => {
+      const id = $("#nid").value.trim(), name = $("#nname").value.trim(), sec = $("#nsec").value;
+      const msg = (t, k = "bad") => ($("#nmsg").innerHTML = `<div class="notice ${k} small">${esc(t)}</div>`);
+      if (!/^\d{5,}$/.test(id)) return msg("Student ID must be digits only (the part before @ in their university email).");
+      if (!name) return msg("Enter the student's name.");
+      const { error } = await sb.from("students").insert({ student_id: id, name, section: sec === "" ? null : +sec });
+      if (error) return msg(/duplicate|unique/i.test(error.message) ? `${id} is already on the list — search for it below to change the section.` : error.message);
+      await viewRoster(); $("#nmsg").innerHTML = `<div class="notice ok small">Added ${esc(id)} — they can sign in with ${esc(id)}@${esc(CFG.ALLOWED_DOMAIN)}</div>`;
+    };
   }
 
   async function previewRoster(files) {
